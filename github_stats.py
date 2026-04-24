@@ -114,6 +114,7 @@ class Queries(object):
             direction: DESC
         }},
         isFork: false,
+        ownerAffiliations: [OWNER, ORGANIZATION_MEMBER],
         after: {"null" if owned_cursor is None else '"'+ owned_cursor +'"'}
     ) {{
       pageInfo {{
@@ -122,6 +123,11 @@ class Queries(object):
       }}
       nodes {{
         nameWithOwner
+        isFork
+        owner {{
+          login
+          __typename
+        }}
         stargazers {{
           totalCount
         }}
@@ -158,6 +164,11 @@ class Queries(object):
       }}
       nodes {{
         nameWithOwner
+        isFork
+        owner {{
+          login
+          __typename
+        }}
         stargazers {{
           totalCount
         }}
@@ -224,6 +235,41 @@ query {{
 }}
 """
 
+    @classmethod
+    def contribs_per_repo_query(cls, years: List[str]) -> str:
+        """
+        :param years: list of years to aggregate contributions over
+        :return: GraphQL query that returns commit/PR/review contributions
+                 grouped by repository for each given year (aliased as yYYYY).
+        """
+        parts = []
+        for year in years:
+            parts.append(f"""
+    y{year}: contributionsCollection(
+        from: "{year}-01-01T00:00:00Z",
+        to: "{int(year) + 1}-01-01T00:00:00Z"
+    ) {{
+      commitContributionsByRepository(maxRepositories: 100) {{
+        repository {{ nameWithOwner }}
+        contributions {{ totalCount }}
+      }}
+      pullRequestContributionsByRepository(maxRepositories: 100) {{
+        repository {{ nameWithOwner }}
+        contributions {{ totalCount }}
+      }}
+      pullRequestReviewContributionsByRepository(maxRepositories: 100) {{
+        repository {{ nameWithOwner }}
+        contributions {{ totalCount }}
+      }}
+    }}""")
+        return f"""
+query {{
+  viewer {{
+    {"".join(parts)}
+  }}
+}}
+"""
+
 
 class Stats(object):
     """
@@ -233,11 +279,13 @@ class Stats(object):
                  session: aiohttp.ClientSession,
                  exclude_repos: Optional[Set] = None,
                  exclude_langs: Optional[Set] = None,
-                 consider_forked_repos: bool = False):
+                 consider_forked_repos: bool = False,
+                 consider_org_repos: bool = False):
         self.username = username
         self._exclude_repos = set() if exclude_repos is None else exclude_repos
         self._exclude_langs = set() if exclude_langs is None else exclude_langs
         self._consider_forked_repos = consider_forked_repos
+        self._consider_org_repos = consider_org_repos
         self.queries = Queries(username, access_token, session)
 
         self._name = None
@@ -246,8 +294,10 @@ class Stats(object):
         self._total_contributions = None
         self._languages = None
         self._repos = None
+        self._repo_details = None
+        self._contribs_per_repo = None
         self._lines_changed = None
-        self._views = None        
+        self._views = None
 
     async def to_str(self) -> str:
         """
@@ -270,6 +320,20 @@ Project page views: {await self.views:,}
 Languages:
   - {formatted_languages}"""
 
+    def _should_count_contrib_repo(self, repo: Dict) -> bool:
+        """
+        Decide whether a repo from `repositoriesContributedTo` should be counted
+        for stats, based on its type (fork / org / user) and the user's flags.
+        """
+        if self._consider_forked_repos:
+            return True
+        if repo.get("isFork"):
+            return False
+        owner_type = (repo.get("owner") or {}).get("__typename", "User")
+        if owner_type == "Organization":
+            return self._consider_org_repos
+        return False
+
     async def get_stats(self) -> None:
         """
         Get lots of summary statistics using one big query. Sets many attributes
@@ -279,7 +343,8 @@ Languages:
         self._languages = dict()
         self._repos = set()
         self._ignored_repos = set()
-        
+        self._repo_details = dict()
+
         next_owned = None
         next_contrib = None
         while True:
@@ -307,38 +372,58 @@ Languages:
                            .get("data", {})
                            .get("viewer", {})
                            .get("repositories", {}))
-            
-            repos = owned_repos.get("nodes", [])
-            if self._consider_forked_repos:
-                repos += contrib_repos.get("nodes", [])
-            else:
-                for repo in contrib_repos.get("nodes", []):
+
+            repos = list(owned_repos.get("nodes", []))
+            for repo in contrib_repos.get("nodes", []):
+                if self._should_count_contrib_repo(repo):
+                    repos.append(repo)
+                else:
                     name = repo.get("nameWithOwner")
-                    if name in self._ignored_repos or name in self._exclude_repos:
-                        continue
-                    self._ignored_repos.add(name)
+                    if (name
+                            and name not in self._ignored_repos
+                            and name not in self._exclude_repos):
+                        self._ignored_repos.add(name)
 
             for repo in repos:
                 name = repo.get("nameWithOwner")
                 if name in self._repos or name in self._exclude_repos:
                     continue
                 self._repos.add(name)
-                self._stargazers += repo.get("stargazers").get("totalCount", 0)
-                self._forks += repo.get("forkCount", 0)
+                stars = repo.get("stargazers", {}).get("totalCount", 0)
+                forks = repo.get("forkCount", 0)
+                self._stargazers += stars
+                self._forks += forks
 
+                repo_languages = {}
                 for lang in repo.get("languages", {}).get("edges", []):
-                    name = lang.get("node", {}).get("name", "Other")
-                    languages = await self.languages
-                    if name in self._exclude_langs: continue
-                    if name in languages:
-                        languages[name]["size"] += lang.get("size", 0)
-                        languages[name]["occurrences"] += 1
+                    lang_name = lang.get("node", {}).get("name", "Other")
+                    if lang_name in self._exclude_langs:
+                        continue
+                    lang_size = lang.get("size", 0)
+                    lang_color = lang.get("node", {}).get("color")
+                    repo_languages[lang_name] = {
+                        "size": lang_size,
+                        "color": lang_color,
+                    }
+                    if lang_name in self._languages:
+                        self._languages[lang_name]["size"] += lang_size
+                        self._languages[lang_name]["occurrences"] += 1
                     else:
-                        languages[name] = {
-                            "size": lang.get("size", 0),
+                        self._languages[lang_name] = {
+                            "size": lang_size,
                             "occurrences": 1,
-                            "color": lang.get("node", {}).get("color")
+                            "color": lang_color,
                         }
+
+                self._repo_details[name] = {
+                    "stars": stars,
+                    "forks": forks,
+                    "is_fork": bool(repo.get("isFork", False)),
+                    "owner": (repo.get("owner") or {}).get("login", ""),
+                    "owner_type": (repo.get("owner") or {}).get(
+                        "__typename", "User"),
+                    "languages": repo_languages,
+                }
 
             if owned_repos.get("pageInfo", {}).get("hasNextPage", False) or \
                     contrib_repos.get("pageInfo", {}).get("hasNextPage", False):
@@ -458,6 +543,61 @@ Languages:
                 .get("contributionCalendar", {}) \
                 .get("totalContributions", 0)
         return self._total_contributions
+
+    @property
+    async def repo_details(self) -> Dict[str, Dict]:
+        """
+        :return: dict mapping "owner/name" to per-repo details:
+                 stars, forks, is_fork, owner, owner_type, languages
+        """
+        if self._repo_details is None:
+            await self.get_stats()
+        return self._repo_details if self._repo_details is not None else {}
+
+    @property
+    async def contribs_per_repo(self) -> Dict[str, Dict[str, int]]:
+        """
+        :return: dict mapping "owner/name" to {"commits", "prs", "reviews"}
+                 using GitHub's contributionsCollection (aggregated across all
+                 years the user has been active).
+        """
+        if self._contribs_per_repo is not None:
+            return self._contribs_per_repo
+        years = (await self.queries.query(Queries.contrib_years())) \
+            .get("data", {}) \
+            .get("viewer", {}) \
+            .get("contributionsCollection", {}) \
+            .get("contributionYears", [])
+        if not years:
+            self._contribs_per_repo = {}
+            return self._contribs_per_repo
+        result = await self.queries.query(
+            Queries.contribs_per_repo_query([str(y) for y in years])
+        )
+        per_repo: Dict[str, Dict[str, int]] = {}
+        year_entries = result.get("data", {}).get("viewer", {}) or {}
+        for year_entry in year_entries.values():
+            if not year_entry:
+                continue
+            for bucket, key in (
+                ("commitContributionsByRepository", "commits"),
+                ("pullRequestContributionsByRepository", "prs"),
+                ("pullRequestReviewContributionsByRepository", "reviews"),
+            ):
+                for item in year_entry.get(bucket) or []:
+                    repo_name = (item.get("repository") or {}).get(
+                        "nameWithOwner")
+                    if not repo_name:
+                        continue
+                    count = (item.get("contributions") or {}).get(
+                        "totalCount", 0)
+                    if repo_name not in per_repo:
+                        per_repo[repo_name] = {
+                            "commits": 0, "prs": 0, "reviews": 0,
+                        }
+                    per_repo[repo_name][key] += count
+        self._contribs_per_repo = per_repo
+        return per_repo
 
     @property
     async def lines_changed(self) -> Tuple[int, int]:
