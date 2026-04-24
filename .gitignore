@@ -136,3 +136,6 @@ dmypy.json
 .idea
 .env
 .venv/
+
+# Local-only audit report — may expose private repo names
+generated/repos-breakdown.md
